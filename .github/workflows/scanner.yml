@@ -1,0 +1,32 @@
+name: Binance & KuCoin SMC Scanner
+
+on:
+  schedule:
+    # প্রতি ১ ঘণ্টায় রান শুরু হবে (পিক আওয়ার এড়াতে ১৭ মিনিটে)
+    - cron: "17 * * * *"
+  workflow_dispatch: {} # Actions ট্যাব থেকে ম্যানুয়ালি চালানোর জন্য
+
+jobs:
+  run-scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Start scanner bot
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          MAX_RUNTIME_SECONDS: "21000"
+        run: python bot.py
