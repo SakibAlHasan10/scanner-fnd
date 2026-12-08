@@ -14,27 +14,27 @@ MAX_RUNTIME_SECONDS = int(os.getenv("MAX_RUNTIME_SECONDS", "21000"))
 
 STATE_FILE = "alert_state.json"
 
-# শুধু 1h, 4h, 1d টাইমফ্রেম ব্যবহৃত হবে
+# শুধু 1h, 4h, 1d টাইমফ্রেম
 TIMEFRAMES = ["1h", "4h", "1d"]
 
-# ফিল্টার ও থ্রেশহোল্ড
-MIN_CONFIRMATION_PCT = 70.0      # মোট কনফার্মেশন পার্সেন্টেজ থ্রেশহোল্ড
-MIN_STRONG_COUNT = 2             # Strong গ্রুপ থেকে ন্যূনতম ২টি মিলতেই হবে
-MIN_SECONDARY_COUNT = 2          # Secondary গ্রুপ থেকে ন্যূনতম ২টি মিলতেই হবে
-COOLDOWN_SECONDS = 10800         # একই কয়েনে ৩ ঘণ্টায় সর্বোচ্চ ১বার অ্যালার্ট
+# ফিল্টার ও থ্রেশহোল্ড (120 পয়েন্ট স্কেলে)
+MIN_SCORE_TO_ALERT = 70.0        # অন্তত ৭০/১২০ পয়েন্ট হলে অ্যালার্ট যাবে
+MIN_STRONG_COUNT = 2             # Strong গ্রুপ থেকে ন্যূনতম ২টি
+MIN_SECONDARY_COUNT = 2          # Secondary গ্রুপ থেকে ন্যূনতম ২টি
+COOLDOWN_SECONDS = 10800         # একই কয়েনে ৩ ঘণ্টায় সর্বোচ্চ ১বার
 MIN_24H_QUOTE_VOL = 2_000_000    # ন্যূনতম $2M 24h ভলিউম
 BATCH_SIZE_PER_CYCLE = 25
 CYCLE_SLEEP_SECONDS = 300
 
-# SMC / Swing / Retest প্যারামিটার
+# SMC / Swing / Retest / Risk প্যারামিটার
 SWING_LOOKBACK = 80
 SWING_PIVOT_LEFT = 3
 SWING_PIVOT_RIGHT = 3
-EQL_TOLERANCE_PCT = 0.004        # ০.৪% এর মধ্যে থাকলে Equal Low (EQL)
-RETEST_TOLERANCE_PCT = 0.015     # ১.৫% tolerance ধরে retest যাচাই
-FIB_RETEST_TOLERANCE_PCT = 0.01  # ১.০% tolerance ধরে Fib retest যাচাই
-MAX_RECENT_PUMP_PCT = 10.0       # সাম্প্রতিক ক্যান্ডেলগুলোতে ১০%+ পাম্প হয়ে গেলে বাদ
-MAX_BTC_DROP_24H_PCT = -3.5      # BTC ২৪ ঘণ্টায় -৩.৫% এর নিচে নামলে গার্ড
+EQL_TOLERANCE_PCT = 0.004
+RETEST_TOLERANCE_PCT = 0.015
+FIB_RETEST_TOLERANCE_PCT = 0.012
+MAX_RECENT_PUMP_PCT = 10.0
+MAX_SL_RISK_PCT = 18.0           # SL যেন অবাস্তব (যেমন 90%) না হয়, সর্বোচ্চ ১৮% রিস্ক ক্যাপ
 
 exchanges = {
     "BINANCE": ccxt.binance({"enableRateLimit": True, "options": {"defaultType": "spot"}}),
@@ -136,15 +136,38 @@ def load_all_coins() -> list[tuple[str, str]]:
     return coin_list
 
 
-def fetch_df(ex_name: str, symbol: str, tf: str, limit: int = 160) -> pd.DataFrame:
-    ex = exchanges[ex_name]
-    bars = ex.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
-    return pd.DataFrame(bars, columns=["ts", "open", "high", "low", "close", "volume"])
+def fetch_df(ex_name: str, symbol: str, tf: str, limit: int = 160) -> pd.DataFrame | None:
+    for ex_try in [ex_name, "BINANCE" if ex_name != "BINANCE" else "KUCOIN"]:
+        try:
+            ex = exchanges[ex_try]
+            if ex_try != ex_name and symbol not in ex.markets:
+                ex.load_markets()
+            if symbol in ex.markets:
+                bars = ex.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
+                if bars and len(bars) >= 20:
+                    return pd.DataFrame(bars, columns=["ts", "open", "high", "low", "close", "volume"])
+        except Exception:
+            continue
+    return None
 
 
-def get_btc_24h_change() -> float:
-    df_btc = fetch_df("BINANCE", "BTC/USDT", "1h", limit=30)
-    return float(((df_btc["close"].iloc[-2] - df_btc["close"].iloc[-26]) / max(df_btc["close"].iloc[-26], 1e-9)) * 100)
+def get_btc_context() -> tuple[float, str]:
+    df_btc = fetch_df("BINANCE", "BTC/USDT", "1h", limit=35)
+    if df_btc is None or len(df_btc) < 26:
+        return 0.0, "SIDEWAYS"
+
+    c_now = float(df_btc["close"].iloc[-2])
+    c_24h = float(df_btc["close"].iloc[-26])
+    chg_24h = ((c_now - c_24h) / max(c_24h, 1e-9)) * 100.0
+
+    if chg_24h >= 1.5:
+        state = "BULLISH"
+    elif chg_24h <= -2.0:
+        state = "BEARISH"
+    else:
+        state = "SIDEWAYS"
+
+    return chg_24h, state
 
 
 # ==========================================
@@ -159,7 +182,7 @@ def calc_rsi_series(series: pd.Series, period: int = 14) -> pd.Series:
 
 
 def find_swings(df_closed: pd.DataFrame, lookback: int = SWING_LOOKBACK) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
-    sub = df_closed.tail(lookback).reset_index(drop=True)
+    sub = df_closed.tail(min(lookback, len(df_closed))).reset_index(drop=True)
     highs = sub["high"].values
     lows = sub["low"].values
 
@@ -178,10 +201,7 @@ def find_swings(df_closed: pd.DataFrame, lookback: int = SWING_LOOKBACK) -> tupl
     return swing_highs, swing_lows
 
 
-def check_eql_and_sweep(df_closed: pd.DataFrame, swing_lows: list[tuple[int, float]]) -> tuple[bool, str]:
-    """
-    সর্বশেষ ক্লোজড ক্যান্ডেলের ভিত্তিতে Equal Lows (EQL) / Swing Low ও Liquidity Sweep যাচাই করে।
-    """
+def check_eql_and_sweep(df_closed: pd.DataFrame, swing_lows: list[tuple[int, float]]) -> tuple[bool, str, float]:
     last_c = df_closed.iloc[-1]
     close_p = float(last_c["close"])
     open_p = float(last_c["open"])
@@ -197,40 +217,43 @@ def check_eql_and_sweep(df_closed: pd.DataFrame, swing_lows: list[tuple[int, flo
             eql_found = True
             eql_level = min(l1, l2)
 
+    recent_low_ref = float(df_closed["low"].tail(20).min())
     sweep_ok = False
+
     if eql_level is not None:
         swept = (low_p < eql_level) and (close_p > eql_level) and (close_p >= open_p)
         near_eql = abs(close_p - eql_level) / max(close_p, 1e-9) <= RETEST_TOLERANCE_PCT
         sweep_ok = swept or near_eql
+        support_ref = min(eql_level, recent_low_ref)
     elif swing_lows:
         last_sl = swing_lows[-1][1]
         swept = (low_p < last_sl) and (close_p > last_sl) and (close_p >= open_p)
         near_sl = abs(close_p - last_sl) / max(close_p, 1e-9) <= RETEST_TOLERANCE_PCT
         sweep_ok = swept or near_sl
+        support_ref = max(last_sl, recent_low_ref * 0.98)
+    else:
+        support_ref = recent_low_ref
 
     ok = (eql_found or bool(swing_lows)) and sweep_ok
     if eql_found and eql_level is not None:
-        desc = f"EQL ~{eql_level:.4f} (Sweep: {'Yes' if sweep_ok else 'No'})"
+        desc = f"EQL ~{eql_level:.6f} ({'Swept' if sweep_ok else 'Watching'})"
     elif swing_lows:
-        desc = f"Swing Low ~{swing_lows[-1][1]:.4f} (Sweep: {'Yes' if sweep_ok else 'No'})"
+        desc = f"Swing Low ~{swing_lows[-1][1]:.6f} ({'Swept' if sweep_ok else 'Watching'})"
     else:
-        desc = "No Swing/EQL"
+        desc = f"Support ~{support_ref:.6f}"
 
-    return ok, desc
+    return ok, desc, support_ref
 
 
 def check_discount_zone(df_closed: pd.DataFrame, price: float, swing_highs: list, swing_lows: list) -> tuple[bool, str, float]:
-    """
-    SMC Discount Zone: সাম্প্রতিক রেঞ্জের নিচের অংশ (<= 45% of range / 0.5 equilibrium-এর নিচে)।
-    """
-    sub = df_closed.tail(SWING_LOOKBACK)
+    sub = df_closed.tail(min(SWING_LOOKBACK, len(df_closed)))
     range_high = max([float(sub["high"].max())] + [v for _, v in swing_highs])
     range_low = min([float(sub["low"].min())] + [v for _, v in swing_lows])
     rng = max(range_high - range_low, 1e-9)
 
     pos_pct = ((price - range_low) / rng) * 100.0
     in_discount = pos_pct <= 45.0
-    desc = f"Discount {pos_pct:.0f}% ({range_low:.4f} - {range_high:.4f})"
+    desc = f"Discount {pos_pct:.0f}%"
     return in_discount, desc, range_low
 
 
@@ -242,12 +265,7 @@ def is_retesting(low_p: float, high_p: float, close_p: float, zone_low: float, z
     return touched or inside_close
 
 
-def check_retested_zones_and_fib(df_closed: pd.DataFrame, swing_highs: list, swing_lows: list) -> tuple[bool, bool, list[str], list[str]]:
-    """
-    শুধুমাত্র যে জোন/লেভেলে retest হয়েছে তা কাউন্ট করে:
-    - Zones: Bullish OB, Bullish FVG, Support Zone, Bullish Trendline
-    - Fib: 0.5, 0.618, 0.786
-    """
+def check_retested_zones_and_fib(df_closed: pd.DataFrame, swing_highs: list, swing_lows: list) -> tuple[bool, bool, str, str]:
     last_c = df_closed.iloc[-1]
     low_p = float(last_c["low"])
     high_p = float(last_c["high"])
@@ -256,7 +274,6 @@ def check_retested_zones_and_fib(df_closed: pd.DataFrame, swing_highs: list, swi
     matched_zones = []
     matched_fibs = []
 
-    # 1) Bullish OB Retest
     avg_body = (df_closed["close"] - df_closed["open"]).abs().rolling(20).mean()
     for i in range(len(df_closed) - 2, max(2, len(df_closed) - 60), -1):
         impulse = float(df_closed.loc[i + 1, "close"]) - float(df_closed.loc[i + 1, "open"])
@@ -265,60 +282,54 @@ def check_retested_zones_and_fib(df_closed: pd.DataFrame, swing_highs: list, swi
             if float(df_closed.loc[i, "close"]) < float(df_closed.loc[i, "open"]):
                 ob_low, ob_high = float(df_closed.loc[i, "low"]), float(df_closed.loc[i, "high"])
                 if is_retesting(low_p, high_p, close_p, ob_low, ob_high, RETEST_TOLERANCE_PCT):
-                    matched_zones.append(f"OB ({ob_low:.4f}-{ob_high:.4f})")
+                    matched_zones.append("BULLISH OB")
                     break
 
-    # 2) Bullish FVG Retest
     for i in range(len(df_closed) - 1, max(2, len(df_closed) - 60), -1):
         if float(df_closed.loc[i, "low"]) > float(df_closed.loc[i - 2, "high"]):
             fvg_low, fvg_high = float(df_closed.loc[i - 2, "high"]), float(df_closed.loc[i, "low"])
             if is_retesting(low_p, high_p, close_p, fvg_low, fvg_high, RETEST_TOLERANCE_PCT):
-                matched_zones.append(f"FVG ({fvg_low:.4f}-{fvg_high:.4f})")
+                matched_zones.append("BULLISH FVG")
                 break
 
-    # 3) Support Zone Retest
     if swing_lows:
         recent_sl = swing_lows[-1][1]
         if is_retesting(low_p, high_p, close_p, recent_sl, recent_sl, RETEST_TOLERANCE_PCT):
-            matched_zones.append(f"Support (~{recent_sl:.4f})")
+            matched_zones.append("SUPPORT ZONE")
 
-    # 4) Bullish Trendline Retest
     if len(swing_lows) >= 2:
         (i1, p1), (i2, p2) = swing_lows[-2], swing_lows[-1]
         if i2 > i1:
-            sub_len = len(df_closed.tail(SWING_LOOKBACK))
+            sub_len = len(df_closed.tail(min(SWING_LOOKBACK, len(df_closed))))
             slope = (p2 - p1) / max(1, (i2 - i1))
             tl_val = float(p2 + slope * ((sub_len - 1) - i2))
             if tl_val > 0 and is_retesting(low_p, high_p, close_p, tl_val, tl_val, RETEST_TOLERANCE_PCT):
-                matched_zones.append(f"Trendline (~{tl_val:.4f})")
+                matched_zones.append("TRENDLINE")
 
-    # 5) Fibonacci Retest (0.5, 0.618, 0.786)
     if swing_highs and swing_lows:
         last_sh = swing_highs[-1][1]
         last_sl = swing_lows[-1][1]
         if last_sh > last_sl:
             diff = last_sh - last_sl
-            fib_levels = {
-                "Fib 0.5": last_sh - 0.5 * diff,
-                "Fib 0.618": last_sh - 0.618 * diff,
-                "Fib 0.786": last_sh - 0.786 * diff,
+            fib_map = {
+                "FIB 0.5": last_sh - 0.5 * diff,
+                "GOLDEN POCKET (0.618)": last_sh - 0.618 * diff,
+                "FIB 0.786": last_sh - 0.786 * diff,
             }
-            for label, lvl in fib_levels.items():
+            for label, lvl in fib_map.items():
                 if is_retesting(low_p, high_p, close_p, lvl, lvl, FIB_RETEST_TOLERANCE_PCT):
-                    matched_fibs.append(f"{label} (~{lvl:.4f})")
+                    matched_fibs.append(label)
 
-    return len(matched_zones) > 0, len(matched_fibs) > 0, matched_zones, matched_fibs
+    zone_str = ", ".join(matched_zones) if matched_zones else "NONE"
+    fib_str = ", ".join(matched_fibs) if matched_fibs else "NONE"
+    return len(matched_zones) > 0, len(matched_fibs) > 0, zone_str, fib_str
 
 
 # ==========================================
 # MANDATORY 12 BULLISH CANDLESTICK PATTERNS
-# (সর্বশেষ ক্লোজ হওয়া ক্যান্ডেল df_closed.iloc[-1] ভিত্তিক)
+# (সর্বশেষ ক্লোজড ক্যান্ডেল df_closed.iloc[-1] ভিত্তিক)
 # ==========================================
 def detect_closed_bullish_patterns(df_closed: pd.DataFrame) -> list[str]:
-    """
-    সবসময় সর্বশেষ ক্লোজ হওয়া ক্যান্ডেল (df_closed.iloc[-1]) এবং তার আগের ক্লোজড ক্যান্ডেলগুলো
-    দিয়ে ১২টি বুলিশ ক্যান্ডেলস্টিক প্যাটার্নের যেকোনো ১টি শনাক্ত করে।
-    """
     if len(df_closed) < 3:
         return []
 
@@ -344,54 +355,32 @@ def detect_closed_bullish_patterns(df_closed: pd.DataFrame) -> list[str]:
     o1, h1, l1, c1_p, rng1, body1, uw1, lw1, bull1, bear1 = props(c1)
     o2, h2, l2, c2_p, rng2, body2, uw2, lw2, bull2, bear2 = props(c2)
 
-    # 1. Hammer
     if lw0 >= body0 * 2.0 and uw0 <= body0 * 0.5 and body0 > 0:
         found.append("Hammer")
-
-    # 2. Inverted Hammer
     if uw0 >= body0 * 2.0 and lw0 <= body0 * 0.5 and body0 > 0:
         found.append("Inverted Hammer")
-
-    # 3. Dragonfly Doji
     if body0 <= rng0 * 0.1 and lw0 >= rng0 * 0.65 and uw0 <= rng0 * 0.15:
         found.append("Dragonfly Doji")
-
-    # 4. Bullish Marubozu
     if bull0 and body0 >= rng0 * 0.85 and uw0 <= rng0 * 0.08 and lw0 <= rng0 * 0.08:
         found.append("Bullish Marubozu")
-
-    # 5. Spinning Top
     if body0 <= rng0 * 0.35 and uw0 >= body0 * 0.8 and lw0 >= body0 * 0.8:
         found.append("Spinning Top")
-
-    # 6. Bullish Harami
     if bear1 and bull0 and body1 > 0:
         if max(o0, c0_p) <= max(o1, c1_p) and min(o0, c0_p) >= min(o1, c1_p):
             found.append("Bullish Harami")
-
-    # 7. Bullish Engulfing
     if bear1 and bull0:
         if c0_p >= max(o1, c1_p) and o0 <= min(o1, c1_p):
             found.append("Bullish Engulfing")
-
-    # 8. Tweezer Bottom
     if abs(l1 - l0) / max(l0, 1e-9) <= 0.002 and bull0 and (bear1 or abs(c1_p - o1) <= rng1 * 0.2):
         found.append("Tweezer Bottom")
 
-    # 9. Morning Star
     mid2 = (o2 + c2_p) / 2.0
     if bear2 and (body1 <= rng1 * 0.35) and bull0 and (c0_p > mid2):
         found.append("Morning Star")
-
-    # 10. Three White Soldiers
     if bull2 and bull1 and bull0 and (c1_p > c2_p) and (c0_p > c1_p) and (body2 >= rng2 * 0.55) and (body1 >= rng1 * 0.55) and (body0 >= rng0 * 0.55):
         found.append("Three White Soldiers")
-
-    # 11. Morning Doji Star
     if bear2 and (body1 <= rng1 * 0.12) and bull0 and (c0_p > mid2):
         found.append("Morning Doji Star")
-
-    # 12. Three Inside Up
     if bear2 and bull1 and (max(o1, c1_p) <= o2) and (min(o1, c1_p) >= c2_p) and bull0 and (c0_p > h2):
         found.append("Three Inside Up")
 
@@ -399,200 +388,205 @@ def detect_closed_bullish_patterns(df_closed: pd.DataFrame) -> list[str]:
 
 
 # ==========================================
-# VOLUME, RSI & HTF BIAS CHECKS
+# VOLUME, RELATIVE STRENGTH & HTF BIAS
 # ==========================================
-def check_volume_spike(df_closed: pd.DataFrame) -> tuple[bool, float, str]:
+def check_volume_spike(df_closed: pd.DataFrame) -> tuple[bool, float]:
     last_vol = float(df_closed["volume"].iloc[-1])
     prev_vol = float(df_closed["volume"].iloc[-2])
     avg_vol_20 = float(df_closed["volume"].tail(21).iloc[:-1].mean())
     mult = last_vol / max(avg_vol_20, 1e-9)
     spike_ok = (mult >= 1.25) and (last_vol >= prev_vol * 0.9)
-    desc = f"Vol {mult:.2f}x ({'Spike' if spike_ok else 'Normal'})"
-    return spike_ok, mult, desc
+    return spike_ok, mult
 
 
 def get_htf_bias(df_4h_closed: pd.DataFrame | None, df_1d_closed: pd.DataFrame | None) -> tuple[bool, str]:
     votes = []
     bull_count = 0
-    for label, d in [("4h", df_4h_closed), ("1d", df_1d_closed)]:
+    for label, d in [("4H", df_4h_closed), ("1D", df_1d_closed)]:
         if d is not None and len(d) >= 50:
             ema50 = float(d["close"].ewm(span=50, adjust=False).mean().iloc[-1])
             close_p = float(d["close"].iloc[-1])
             is_b = close_p >= ema50
             if is_b:
                 bull_count += 1
-            votes.append(f"{label}:{'BULL' if is_b else 'BEAR'}")
+            votes.append(f"{label} {'BULLISH' if is_b else 'BEARISH'}")
     if not votes:
-        return True, "N/A"
+        return True, "SIDEWAYS"
     return bull_count >= 1, " | ".join(votes)
 
 
 # ==========================================
-# SETUP EVALUATION & PERCENTAGE SCORING
+# EVALUATION & SCREENSHOT-STYLE ALERT FORMAT
 # ==========================================
 def evaluate_tf_setup(
-    symbol: str,
     tf: str,
     df: pd.DataFrame,
     btc_chg_24h: float,
+    btc_state: str,
     htf_ok: bool,
     htf_bias_str: str,
 ) -> dict:
-    # সর্বশেষ চলমান (running) ক্যান্ডেল বাদ দিয়ে সর্বশেষ ক্লোজড ক্যান্ডেলের ওপর ভিত্তি করে বিশ্লেষণ
     df_closed = df.iloc[:-1].reset_index(drop=True)
     last_closed = df_closed.iloc[-1]
     price = float(last_closed["close"])
 
-    # Pump guard
+    # 24h বা সাম্প্রতিক মুভ ও Relative Strength (%)
+    lookback_24h = min(24, len(df_closed) - 1)
+    coin_chg = ((price - float(df_closed["close"].iloc[-1 - lookback_24h])) / max(float(df_closed["close"].iloc[-1 - lookback_24h]), 1e-9)) * 100.0
+    rel_strength_pct = coin_chg - btc_chg_24h
+
     base_price = float(df_closed["close"].iloc[-4]) if len(df_closed) >= 4 else float(last_closed["open"])
     recent_gain_pct = ((price - base_price) / max(base_price, 1e-9)) * 100.0
     pumped = recent_gain_pct >= MAX_RECENT_PUMP_PCT
 
-    # Mandatory Candle Confirmation (12 bullish patterns on closed candle)
     patterns = detect_closed_bullish_patterns(df_closed)
     candle_ok = len(patterns) > 0
 
-    # Swings & SMC
     swing_highs, swing_lows = find_swings(df_closed, SWING_LOOKBACK)
-    discount_ok, discount_desc, range_low = check_discount_zone(df_closed, price, swing_highs, swing_lows)
-    zone_retest_ok, fib_retest_ok, matched_zones, matched_fibs = check_retested_zones_and_fib(df_closed, swing_highs, swing_lows)
-    vol_ok, vol_mult, vol_desc = check_volume_spike(df_closed)
-
-    sweep_ok, swing_desc = check_eql_and_sweep(df_closed, swing_lows)
+    discount_ok, discount_desc, _ = check_discount_zone(df_closed, price, swing_highs, swing_lows)
+    zone_retest_ok, fib_retest_ok, zone_str, fib_str = check_retested_zones_and_fib(df_closed, swing_highs, swing_lows)
+    vol_ok, vol_mult = check_volume_spike(df_closed)
+    sweep_ok, swing_desc, support_ref = check_eql_and_sweep(df_closed, swing_lows)
 
     rsi_series = calc_rsi_series(df_closed["close"], 14)
     rsi_now = float(rsi_series.iloc[-1])
     rsi_prev = float(rsi_series.iloc[-2]) if len(rsi_series) >= 2 else rsi_now
-    rsi_up_ok = (rsi_now <= 58.0) and (rsi_now > rsi_prev)
+    rsi_up_ok = (rsi_now <= 62.0) and (rsi_now > rsi_prev)
 
-    btc_ok = btc_chg_24h > MAX_BTC_DROP_24H_PCT
-    htf_btc_ok = htf_ok and btc_ok
+    btc_guard_ok = (btc_state != "BEARISH") and htf_ok
 
-    # Strong Points (অন্তত ২টি মিলতেই হবে) -> মোট 55% ওয়েটেজ
+    # Strong Points (অন্তত ২টি মিলতেই হবে) -> মোট 65 pts
     strong_items = [
-        ("Retested Zone", zone_retest_ok, 15, f"Retested: {', '.join(matched_zones)}" if zone_retest_ok else "No Retested OB/FVG/Sup/TL"),
-        ("Retested Fib", fib_retest_ok, 15, f"Fib: {', '.join(matched_fibs)}" if fib_retest_ok else "No Retested Fib (0.5/0.618/0.786)"),
-        ("SMC Discount", discount_ok, 15, discount_desc),
-        ("Volume Spike", vol_ok, 10, vol_desc),
+        ("Retested Zone", zone_retest_ok, 20, f"Retested {zone_str}" if zone_retest_ok else "No Retested Zone"),
+        ("Retested Fib", fib_retest_ok, 20, f"Fibonacci {fib_str}" if fib_retest_ok else "No Retested Fib"),
+        ("SMC Discount", discount_ok, 15, f"SMC {discount_desc}"),
+        ("Volume Spike", vol_ok, 10, f"Volume {vol_mult:.2f}x"),
     ]
 
-    # Secondary Points (অন্তত ২টি মিলতেই হবে) -> মোট 30% ওয়েটেজ
+    # Secondary Points (অন্তত ২টি মিলতেই হবে) -> মোট 35 pts
     secondary_items = [
-        ("Swing/EQL Sweep", sweep_ok, 10, swing_desc),
-        ("Bottom RSI Up", rsi_up_ok, 10, f"RSI {rsi_prev:.1f}->{rsi_now:.1f}"),
-        ("HTF & BTC Guard", htf_btc_ok, 10, f"HTF {htf_bias_str} | BTC {btc_chg_24h:+.2f}%"),
+        ("Swing/EQL Sweep", sweep_ok, 15, swing_desc),
+        ("Bottom RSI Up", rsi_up_ok, 10, f"RSI Up ({rsi_prev:.1f}->{rsi_now:.1f})"),
+        ("BTC & HTF Guard", btc_guard_ok, 10, f"BTC {btc_state} / {htf_bias_str}"),
     ]
 
-    # Mandatory Candle Confirmation -> 15% ওয়েটেজ (সবসময় থাকতে হবে)
-    candle_pts = 15 if candle_ok else 0
+    # Mandatory Closed Candle -> 20 pts (মোট = 120 pts)
+    candle_pts = 20 if candle_ok else 0
 
     strong_count = sum(1 for _, ok, _, _ in strong_items if ok)
     secondary_count = sum(1 for _, ok, _, _ in secondary_items if ok)
 
-    total_pct = float(candle_pts)
-    met = []
-    unmet = []
+    score_120 = float(candle_pts)
+    checks_lines = []
 
     if candle_ok:
-        met.append(f"✅ [MANDATORY] Candle: {', '.join(patterns)} (+15%)")
+        checks_lines.append(f"✅ Closed Candle: {', '.join(patterns)}")
     else:
-        unmet.append("⬜ [MANDATORY] No closed bullish pattern (0%)")
+        checks_lines.append("⬜ Closed Candle: Waiting bullish pattern")
 
-    for name, ok, pts, detail in strong_items:
+    for _, ok, pts, label in strong_items:
         if ok:
-            total_pct += pts
-            met.append(f"✅ [STRONG] {name}: {detail} (+{pts}%)")
+            score_120 += pts
+            checks_lines.append(f"✅ {label}")
         else:
-            unmet.append(f"⬜ [STRONG] {name}: {detail}")
+            checks_lines.append(f"⬜ {label}")
 
-    for name, ok, pts, detail in secondary_items:
+    for _, ok, pts, label in secondary_items:
         if ok:
-            total_pct += pts
-            met.append(f"✅ [SEC] {name}: {detail} (+{pts}%)")
+            score_120 += pts
+            checks_lines.append(f"✅ {label}")
         else:
-            unmet.append(f"⬜ [SEC] {name}: {detail}")
+            checks_lines.append(f"⬜ {label}")
+
+    if rel_strength_pct > 0:
+        checks_lines.append(f"✅ Relative Strength: {rel_strength_pct:+.2f}%")
+    else:
+        checks_lines.append(f"⬜ Relative Strength: {rel_strength_pct:+.2f}%")
 
     if pumped:
-        total_pct = max(0.0, total_pct - 35.0)
-        unmet.append(f"⛔ Pumped ({recent_gain_pct:+.1f}%) penalty applied")
+        score_120 = max(0.0, score_120 - 40.0)
 
-    structure_eligible = (
+    eligible = (
         candle_ok
         and (not pumped)
         and (strong_count >= MIN_STRONG_COUNT)
         and (secondary_count >= MIN_SECONDARY_COUNT)
     )
 
+    # বাস্তবসম্মত Reference Entry, SL (সর্বোচ্চ MAX_SL_RISK_PCT ক্যাপসহ), TP1 (2R), TP2 (3R)
     entry = price
-    sl_ref = min(range_low, float(last_closed["low"]))
-    sl = min(sl_ref * 0.99, entry * 0.96)
+    raw_sl = min(support_ref * 0.992, float(last_closed["low"]) * 0.995)
+    min_allowed_sl = entry * (1.0 - (MAX_SL_RISK_PCT / 100.0))
+    sl = max(raw_sl, min_allowed_sl)
+    if sl >= entry:
+        sl = entry * 0.95
+
     risk_amt = max(entry - sl, entry * 0.01)
-    tp1 = entry + 2 * risk_amt
-    tp2 = entry + 3 * risk_amt
-    est_risk_pct = (abs(entry - sl) / max(entry, 1e-9)) * 100
+    tp1 = entry + 2.0 * risk_amt
+    tp2 = entry + 3.0 * risk_amt
+    est_risk_pct = ((entry - sl) / max(entry, 1e-9)) * 100.0
+    support_display = support_ref if support_ref < entry else sl
+
+    status_text = "⏳ Waiting for confirmation" if score_120 < 95 else "🟢 Watch confirmation ready"
 
     return {
         "tf": tf,
-        "conf_pct": total_pct,
-        "eligible": structure_eligible,
-        "candle_ok": candle_ok,
+        "score_120": score_120,
+        "eligible": eligible,
+        "pumped": pumped,
         "strong_count": strong_count,
         "secondary_count": secondary_count,
-        "pumped": pumped,
-        "recent_gain_pct": recent_gain_pct,
+        "status_text": status_text,
         "entry": entry,
         "sl": sl,
         "tp1": tp1,
         "tp2": tp2,
         "est_risk_pct": est_risk_pct,
-        "patterns_str": ", ".join(patterns) if patterns else "None",
-        "zones_str": ", ".join(matched_zones) if matched_zones else "None",
-        "fibs_str": ", ".join(matched_fibs) if matched_fibs else "None",
+        "support_val": support_display,
+        "fib_str": fib_str,
+        "zone_str": zone_str,
         "discount_desc": discount_desc,
-        "swing_desc": swing_desc,
-        "vol_desc": vol_desc,
         "rsi_now": rsi_now,
-        "rsi_prev": rsi_prev,
-        "htf_bias": htf_bias_str,
-        "met": met,
-        "unmet": unmet,
+        "vol_mult": vol_mult,
+        "btc_state": btc_state,
+        "rel_strength_pct": rel_strength_pct,
+        "patterns_str": ", ".join(patterns) if patterns else "None",
+        "checks_lines": checks_lines,
     }
 
 
-def format_alert(ex_name: str, symbol: str, best: dict, all_scores: dict) -> str:
+def format_screenshot_style_alert(ex_name: str, symbol: str, best: dict) -> str:
     clean_sym = symbol.replace("/", "")
-    tf_line = " | ".join([f"{t}: {s:.0f}%" for t, s in all_scores.items()])
-    met_text = "\n".join(best["met"])
-    unmet_text = "\n".join(best["unmet"]) if best["unmet"] else "None"
+    checks_block = "\n".join(best["checks_lines"])
 
     return (
-        f"🟢 *FND*\n"
+        f"🔍 *SMC BOTTOM SCANNER ({best['tf']} CLOSED)*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏦 Exchange: *{ex_name}*\n"
-        f"🪙 Coin: `{clean_sym}`\n"
-        f"🕒 TF (Closed Candle): *{best['tf']}*\n"
-        f"📊 Total Score: *{best['conf_pct']:.0f}%*\n"
-        f"🧩 Counts: *Strong {best['strong_count']}/4 | Sec {best['secondary_count']}/3*\n"
-        f"🧭 All TFs: `{tf_line}`\n"
+        f"👀 *EARLY WATCH ALERT*\n"
+        f"🪙 *ALTCOIN*\n"
+        f"🪙 Coin: `{clean_sym}` ({ex_name})\n"
+        f"📊 Score: *{best['score_120']:.0f}/120*\n"
+        f"📌 Status: *{best['status_text']}*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 Ref Entry: `{best['entry']:.6f}`\n"
-        f"🛑 Ref SL: `{best['sl']:.6f}`\n"
-        f"🏁 TP1 (2R): `{best['tp1']:.6f}`\n"
-        f"🏆 TP2 (3R): `{best['tp2']:.6f}`\n"
+        f"🟢 Reference Entry: `{best['entry']:.6f}`\n"
+        f"🔴 Reference SL: `{best['sl']:.6f}`\n"
+        f"🎯 TP1 (2R): `{best['tp1']:.6f}`\n"
+        f"🎯 TP2 (3R): `{best['tp2']:.6f}`\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🛡️ Est. Risk: *{best['est_risk_pct']:.2f}%*\n"
-        f"🕯️ Closed Pattern: `{best['patterns_str']}`\n"
-        f"📉 SMC Zone: `{best['discount_desc']}`\n"
-        f"🎯 Retested Zone: `{best['zones_str']}`\n"
-        f"📐 Fib Retest: `{best['fibs_str']}`\n"
-        f"🔎 Swing/Sweep: `{best['swing_desc']}`\n"
-        f"📈 RSI/Vol: `{best['rsi_prev']:.1f}->{best['rsi_now']:.1f}` | {best['vol_desc']}\n\n"
-        f"*Matched Checks:*\n"
-        f"{met_text}\n\n"
-        f"*Other / Unmet Checks:*\n"
-        f"{unmet_text}\n"
+        f"🛡️ Estimated Risk: *{best['est_risk_pct']:.2f}%*\n"
+        f"📍 Support: `{best['support_val']:.6f}`\n"
+        f"📐 Fibonacci: `{best['fib_str']}`\n"
+        f"🧱 Zone/SMC: `{best['zone_str']} | {best['discount_desc']}`\n"
+        f"🕯️ Candle: `{best['patterns_str']}`\n"
+        f"📊 RSI: `{best['rsi_now']:.1f}`\n"
+        f"📈 Volume: `{best['vol_mult']:.2f}x`\n"
+        f"₿ BTC Market: *{best['btc_state']}*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ *CLOSED-CANDLE BOTTOM WATCH — VERIFY ON CHART.*"
+        f"Confirmation:\n"
+        f"{checks_block}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ *WATCH ONLY — NOT A BUY SIGNAL.*\n"
+        f"_Wait for bullish reversal and volume confirmation._"
     )
 
 
@@ -615,11 +609,7 @@ def main():
             break
 
         cycle_start = time.time()
-        try:
-            btc_chg = get_btc_24h_change()
-        except Exception as e:
-            print("BTC ডেটা আনতে সমস্যা:", e)
-            btc_chg = 0.0
+        btc_chg_24h, btc_state = get_btc_context()
 
         batch = []
         for _ in range(min(BATCH_SIZE_PER_CYCLE, len(all_coins))):
@@ -632,39 +622,45 @@ def main():
             try:
                 dfs = {}
                 for tf in TIMEFRAMES:
-                    dfs[tf] = fetch_df(ex_name, symbol, tf, limit=160)
+                    d = fetch_df(ex_name, symbol, tf, limit=160)
+                    if d is not None:
+                        dfs[tf] = d
+
+                if not dfs:
+                    continue
 
                 df_4h_closed = dfs["4h"].iloc[:-1] if "4h" in dfs and len(dfs["4h"]) > 1 else None
                 df_1d_closed = dfs["1d"].iloc[:-1] if "1d" in dfs and len(dfs["1d"]) > 1 else None
                 htf_ok, htf_bias_str = get_htf_bias(df_4h_closed, df_1d_closed)
 
                 results = []
-                all_scores = {}
-                for tf in TIMEFRAMES:
-                    res = evaluate_tf_setup(symbol, tf, dfs[tf], btc_chg, htf_ok, htf_bias_str)
-                    results.append(res)
-                    all_scores[tf] = res["conf_pct"]
+                for tf, d in dfs.items():
+                    if len(d) >= 25:
+                        results.append(evaluate_tf_setup(tf, d, btc_chg_24h, btc_state, htf_ok, htf_bias_str))
+
+                if not results:
+                    continue
 
                 tf_priority = {"1d": 3, "4h": 2, "1h": 1}
-                best = max(results, key=lambda x: (x["eligible"], x["conf_pct"], tf_priority.get(x["tf"], 0)))
+                best = max(results, key=lambda x: (x["eligible"], x["score_120"], tf_priority.get(x["tf"], 0)))
 
                 now = time.time()
                 last_sent = last_alert_time.get(symbol, 0)
 
                 if (
                     best["eligible"]
-                    and best["conf_pct"] >= MIN_CONFIRMATION_PCT
+                    and best["score_120"] >= MIN_SCORE_TO_ALERT
                     and (now - last_sent >= COOLDOWN_SECONDS)
                 ):
-                    msg = format_alert(ex_name, symbol, best, all_scores)
+                    msg = format_screenshot_style_alert(ex_name, symbol, best)
                     print("\n" + msg)
                     send_telegram(msg)
                     last_alert_time[symbol] = now
                     save_alert_state(last_alert_time)
                 else:
                     print(
-                        f"[{ex_name}] {symbol} -> {best['tf']} ({best['conf_pct']:.0f}%) "
-                        f"[Eligible={best['eligible']} | S={best['strong_count']} | Sec={best['secondary_count']} | {best['patterns_str']}]"
+                        f"[{ex_name}] {symbol} -> {best['tf']} ({best['score_120']:.0f}/120) "
+                        f"[Eligible={best['eligible']} | S={best['strong_count']} | Sec={best['secondary_count']}]"
                     )
             except Exception as e:
                 print(f"[{ex_name}] {symbol} error:", e)
