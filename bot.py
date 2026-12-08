@@ -560,7 +560,7 @@ def format_screenshot_style_alert(ex_name: str, symbol: str, best: dict) -> str:
     checks_block = "\n".join(best["checks_lines"])
 
     return (
-        f"🔍 *SMC BOTTOM SCANNER ({best['tf']} CLOSED)*\n"
+        f"🔍 *FND SCANNER ({best['tf']} CLOSED)*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👀 *EARLY WATCH ALERT*\n"
         f"🪙 *ALTCOIN*\n"
