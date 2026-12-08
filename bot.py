@@ -566,7 +566,7 @@ def format_alert(ex_name: str, symbol: str, best: dict, all_scores: dict) -> str
     unmet_text = "\n".join(best["unmet"]) if best["unmet"] else "None"
 
     return (
-        f"🟢 *SMC BOTTOM REVERSAL ALERT*\n"
+        f"🟢 *FND*\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🏦 Exchange: *{ex_name}*\n"
         f"🪙 Coin: `{clean_sym}`\n"
