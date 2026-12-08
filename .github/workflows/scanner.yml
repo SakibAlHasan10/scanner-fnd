@@ -2,9 +2,9 @@ name: Binance & KuCoin SMC Scanner
 
 on:
   schedule:
-    # প্রতি ১ ঘণ্টায় রান শুরু হবে (পিক আওয়ার এড়াতে ১৭ মিনিটে)
+    # প্রতি ১ ঘণ্টায় রান শুরু হবে (পিক আওয়ার এড়াতে ১৭ মিনিটে)
     - cron: "17 * * * *"
-  workflow_dispatch: {} # Actions ট্যাব থেকে ম্যানুয়ালি চালানোর জন্য
+  workflow_dispatch: {} # Actions ট্যাব থেকে ম্যানুয়ালি চালানোর জন্য
 
 jobs:
   run-scanner:
